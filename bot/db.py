@@ -193,6 +193,27 @@ class RequestsDB:
             log.error("Не удалось прочитать заявку %s: %s", request_id, exc)
             return None
 
+    def _last_requester_sync(self, user_id: int) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT department, requester_category, contact, phone
+                FROM requests
+                WHERE telegram_user_id = ? AND COALESCE(source, 'telegram') = 'telegram'
+                ORDER BY created_ts DESC LIMIT 1
+                """,
+                (user_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    async def last_requester(self, user_id: int) -> dict | None:
+        """Данные заявителя из его последней Telegram-заявки — чтобы не вводить их заново."""
+        try:
+            return await asyncio.to_thread(self._last_requester_sync, user_id)
+        except sqlite3.Error as exc:
+            log.error("Не удалось прочитать данные заявителя %s: %s", user_id, exc)
+            return None
+
     def _get_by_id_sync(self, request_id: str) -> dict | None:
         with self._connect() as conn:
             row = conn.execute(

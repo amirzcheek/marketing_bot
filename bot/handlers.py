@@ -72,7 +72,16 @@ log = logging.getLogger(__name__)
     EDIT_MENU,
 ) = range(16)
 
+# ATTACH_ASK и PRIORITY в диалоге больше не используются (файлы принимаются на шаге
+# описания, приоритет выводится из срока). Имена оставлены, чтобы номера состояний
+# не сдвинулись: черновики, сохранённые PicklePersistence, хранят состояние числом.
+
 MIN_DESCRIPTION_LEN = 10
+
+# Сколько ждём фоновую обработку описания (LLM) в момент отправки заявки.
+LLM_SUBMIT_WAIT = 15.0
+
+MEDIA = filters.PHOTO | filters.Document.ALL | filters.VIDEO | filters.ANIMATION
 
 
 # --- клавиатуры -------------------------------------------------------------
@@ -142,17 +151,23 @@ def _task_types_kb(context: ContextTypes.DEFAULT_TYPE) -> InlineKeyboardMarkup:
         for key in keys
         if key in REQUEST_TYPES
     ]
-    rows.append(_back_row(context, "department"))
+    rows.append(_back_row(context, _type_back(context)))
     return InlineKeyboardMarkup(rows)
 
 
-def _priority_kb(context: ContextTypes.DEFAULT_TYPE) -> InlineKeyboardMarkup:
-    rows = [
-        [InlineKeyboardButton(label, callback_data=f"prio:{key}")]
-        for key, (label, _, _) in PRIORITIES.items()
-    ]
-    rows.append(_back_row(context, "deadline"))
-    return InlineKeyboardMarkup(rows)
+def _type_back(context: ContextTypes.DEFAULT_TYPE) -> str:
+    """Куда ведёт «Назад» с шага типа: к подразделению, если его спрашивали, иначе к отделу."""
+    if context.user_data.get("asked_requester"):
+        return "department"
+    registry: DepartmentRegistry = context.bot_data["registry"]
+    return "menu" if registry.single_enabled is not None else "target"
+
+
+def _asks_deadline(context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """Спрашивает ли выбранный отдел-исполнитель срок (ask_deadline в departments.yaml)."""
+    registry: DepartmentRegistry = context.bot_data["registry"]
+    dep = registry.get(_ticket(context).target_department)
+    return dep.ask_deadline if dep else True
 
 
 def _deadline_kb(context: ContextTypes.DEFAULT_TYPE) -> InlineKeyboardMarkup:
@@ -164,20 +179,10 @@ def _deadline_kb(context: ContextTypes.DEFAULT_TYPE) -> InlineKeyboardMarkup:
 
     return InlineKeyboardMarkup(
         [
-            [preset("📅 Сегодня", 0), preset("Завтра", 1)],
+            [preset("🔴 Сегодня", 0), preset("Завтра", 1)],
             [preset("🗓 +3 дня", 3), preset("Неделя", 7)],
             [InlineKeyboardButton("✏️ Своя дата", callback_data="deadline:manual")],
             [InlineKeyboardButton("♾ Без срока", callback_data="deadline:none")],
-            _back_row(context, "attach"),
-        ]
-    )
-
-
-def _attach_ask_kb(context: ContextTypes.DEFAULT_TYPE) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        [
-            [InlineKeyboardButton("📎 Приложить", callback_data="attach:yes")],
-            [InlineKeyboardButton("Пропустить", callback_data="attach:skip")],
             _back_row(context, "description"),
         ]
     )
@@ -196,7 +201,8 @@ def _confirm_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [InlineKeyboardButton("✅ Отправить", callback_data="final:send")],
-            [InlineKeyboardButton("✏️ Исправить", callback_data="final:edit")],
+            [InlineKeyboardButton("👤 Изменить заявителя", callback_data="final:requester")],
+            [InlineKeyboardButton("✏️ Исправить заявку", callback_data="final:edit")],
             [InlineKeyboardButton("❌ Отмена", callback_data="final:cancel")],
         ]
     )
@@ -205,13 +211,21 @@ def _confirm_kb() -> InlineKeyboardMarkup:
 def _edit_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
-            [InlineKeyboardButton("Ваше подразделение", callback_data="edit:department")],
             [InlineKeyboardButton("Тип обращения", callback_data="edit:type")],
             [InlineKeyboardButton("Описание", callback_data="edit:description")],
             [InlineKeyboardButton("Материалы", callback_data="edit:attachments")],
-            [InlineKeyboardButton("Дедлайн", callback_data="edit:deadline")],
-            [InlineKeyboardButton("Приоритет", callback_data="edit:priority")],
-            [InlineKeyboardButton("Контакт", callback_data="edit:contact")],
+            [InlineKeyboardButton("Срок", callback_data="edit:deadline")],
+            [InlineKeyboardButton("⬅️ Назад к сводке", callback_data="edit:back")],
+        ]
+    )
+
+
+def _requester_kb() -> InlineKeyboardMarkup:
+    """Данные заявителя: подставляются из прошлой заявки, здесь их можно поменять."""
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("Подразделение", callback_data="edit:department")],
+            [InlineKeyboardButton("Имя и контакт", callback_data="edit:contact")],
             [InlineKeyboardButton("Телефон", callback_data="edit:phone")],
             [InlineKeyboardButton("⬅️ Назад к сводке", callback_data="edit:back")],
         ]
@@ -297,51 +311,42 @@ async def show_task_type(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 async def show_description(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     await _send(
         update,
-        "<b>Шаг: описание.</b> Опишите задачу: что нужно, для чего, пожелания по формату.",
+        "<b>Шаг: описание.</b> Опишите задачу: что нужно, для чего, пожелания по формату.\n\n"
+        "📎 Фото, видео и документы можно прислать прямо сюда — с подписью-описанием "
+        "или отдельными сообщениями, в любой момент до отправки заявки.",
         _back_only_kb(context, "type"),
     )
     return DESCRIPTION
 
 
-async def show_attach_ask(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    await _send(
-        update,
-        "<b>Шаг: материалы.</b> Приложить файлы? (фото, видео, документы — примеры, референсы, скриншоты)",
-        _attach_ask_kb(context),
-    )
-    return ATTACH_ASK
-
-
 async def show_deadline(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     await _send(
         update,
-        "<b>Шаг: срок.</b> К какому сроку нужно? Выберите кнопкой ниже.",
+        "<b>Шаг: срок.</b> К какому сроку нужно?\n"
+        "<i>«Сегодня» — заявка уйдёт как срочная.</i>",
         _deadline_kb(context),
     )
     return DEADLINE
 
 
-async def show_priority(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    await _send(update, "<b>Шаг: приоритет.</b> Насколько срочно?", _priority_kb(context))
-    return PRIORITY
-
-
 async def show_contact(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     await _send(
         update,
-        "<b>Шаг: контакт.</b> Имя (и почта по желанию) для уточнений.\n"
+        "<b>Имя и контакт.</b> Имя (и почта по желанию) для уточнений.\n"
         "Например: <code>Айгуль Смагулова, a.smagulova@knus.edu.kz</code>",
-        _back_only_kb(context, "priority"),
+        _back_only_kb(context, "summary"),
     )
     return CONTACT
 
 
 async def show_phone(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    back = "deadline" if _asks_deadline(context) else "description"
     await _send(
         update,
         "<b>Шаг: телефон.</b> Укажите номер телефона для связи (обязательно).\n"
-        "Например: <code>+7 701 123 45 67</code>",
-        _back_only_kb(context, "contact"),
+        "Например: <code>+7 701 123 45 67</code>\n\n"
+        "<i>Бот запомнит номер и в следующих заявках подставит его сам.</i>",
+        _back_only_kb(context, back),
     )
     return PHONE
 
@@ -383,16 +388,46 @@ def _apply_target(context: ContextTypes.DEFAULT_TYPE, code: str) -> bool:
     return True
 
 
+async def _apply_profile(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Подставляет в новую заявку данные заявителя из его прошлой заявки.
+
+    Чего в прошлой заявке нет (или заявка первая) — спросим по ходу диалога;
+    имя по умолчанию берём из профиля Telegram. Поменять всё это можно в сводке.
+    """
+    ticket = _ticket(context)
+    user = update.effective_user
+    db: RequestsDB = context.bot_data["db"]
+    last = await db.last_requester(user.id) or {}
+
+    ticket.department = (last.get("department") or "").strip()
+    ticket.requester_category = (last.get("requester_category") or "").strip()
+    ticket.contact = (last.get("contact") or "").strip() or (user.full_name or "").strip()
+    phone = (last.get("phone") or "").strip()
+    ticket.phone = phone if valid_phone(phone) else ""
+
+
+async def _after_target(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """После выбора отдела-исполнителя: подразделение спрашиваем, только если не знаем его."""
+    if _ticket(context).department:
+        return await show_task_type(update, context)
+    context.user_data["asked_requester"] = True
+    return await show_category(update, context)
+
+
 async def menu_create(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     await update.callback_query.answer()
     context.user_data["editing"] = False
+    context.user_data["asked_requester"] = False
+    # «Создать заявку» — всегда новая заявка: остатки брошенного черновика не тянем
+    context.user_data["ticket"] = Ticket()
+    await _apply_profile(update, context)
     registry: DepartmentRegistry = context.bot_data["registry"]
 
     # один включённый отдел — шаг выбора получателя незачем показывать
     single = registry.single_enabled
     if single is not None:
         _apply_target(context, single.code)
-        return await show_category(update, context)
+        return await _after_target(update, context)
     return await show_target(update, context)
 
 
@@ -406,7 +441,7 @@ async def target_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
 
     if _editing(context):
         return await show_summary(update, context)
-    return await show_category(update, context)
+    return await _after_target(update, context)
 
 
 async def category_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -429,10 +464,7 @@ _NAV = {
     "department": show_department,
     "type": show_task_type,
     "description": show_description,
-    "attach": show_attach_ask,
     "deadline": show_deadline,
-    "priority": show_priority,
-    "contact": show_contact,
     "summary": show_summary,
 }
 
@@ -532,71 +564,101 @@ async def description_entered(update: Update, context: ContextTypes.DEFAULT_TYPE
         )
         return DESCRIPTION
 
+    return await _description_done(update, context, text)
+
+
+async def description_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Файл на шаге описания: сохраняем его, а подпись к нему считаем описанием."""
+    message = update.effective_message
+    note = _add_attachment(context, message)
+    caption = (message.caption or "").strip()
+
+    if len(caption) < MIN_DESCRIPTION_LEN:
+        await message.reply_text(
+            f"{note}\n\nТеперь опишите задачу текстом: что нужно, для чего, формат.",
+            parse_mode=ParseMode.HTML,
+        )
+        return DESCRIPTION
+
+    await message.reply_text(note, parse_mode=ParseMode.HTML)
+    return await _description_done(update, context, caption)
+
+
+async def _description_done(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> int:
     ticket = _ticket(context)
     ticket.description = text[:4000]
+    # LLM работает в фоне — человек идёт дальше, результат подставится при отправке
+    _start_llm(context, update.effective_user.id, ticket)
+
+    if _editing(context):
+        return await show_summary(update, context)
+    if _asks_deadline(context):
+        return await show_deadline(update, context)
+    _set_deadline(ticket, None)
+    return await _after_deadline(update, context)
+
+
+# --- обработка описания LLM (в фоне) ----------------------------------------
+
+
+def _start_llm(context: ContextTypes.DEFAULT_TYPE, user_id: int, ticket: Ticket) -> None:
+    """Запускает нормализацию описания и подсказку типа, не задерживая диалог.
+
+    Задачи лежат в bot_data (он не сохраняется на диск): asyncio.Task не пиклится,
+    в user_data ему нельзя.
+    """
+    tasks: dict = context.bot_data.setdefault("llm_tasks", {})
+    previous = tasks.pop(user_id, None)
+    if previous is not None and not previous.done():
+        previous.cancel()  # описание переписали — прежний результат не нужен
+
     ticket.description_normalized = ""
     ticket.suggested_type = ""
 
     llm: LLMClient = context.bot_data["llm"]
-    if llm.enabled:
-        notice = await update.effective_message.reply_text("⏳ Обрабатываю описание…")
-        # подсказку типа ищем среди типов ВЫБРАННОГО отдела
-        registry: DepartmentRegistry = context.bot_data["registry"]
-        known = [
-            REQUEST_TYPES[k][1]
-            for k in registry.request_types(ticket.target_department)
-            if k in REQUEST_TYPES and REQUEST_TYPES[k][1]
-        ]
+    if not llm.enabled:
+        return
+
+    # подсказку типа ищем среди типов ВЫБРАННОГО отдела
+    registry: DepartmentRegistry = context.bot_data["registry"]
+    known = [
+        REQUEST_TYPES[k][1]
+        for k in registry.request_types(ticket.target_department)
+        if k in REQUEST_TYPES and REQUEST_TYPES[k][1]
+    ]
+    description = ticket.description
+
+    async def run() -> None:
         # оба запроса к LLM — параллельно, чтобы не ждать их по очереди
         normalized, suggested = await asyncio.gather(
-            llm.normalize(ticket.description),
-            llm.suggest_type(ticket.description, known),
+            llm.normalize(description),
+            llm.suggest_type(description, known),
         )
+        if ticket.description != description:
+            return  # пока считали, описание изменили
         if normalized:
             ticket.description_normalized = normalized
         if suggested:
             ticket.suggested_type = suggested
-        try:
-            await notice.delete()
-        except TelegramError:
-            pass
 
-        if ticket.description_normalized:
-            await update.effective_message.reply_text(
-                f"📝 Кратко: <i>{escape(ticket.description_normalized)}</i>",
-                parse_mode=ParseMode.HTML,
-            )
-        if ticket.suggested_type and ticket.suggested_type != ticket.task_type:
-            await update.effective_message.reply_text(
-                f"💡 Похоже, это тип «<b>{escape(ticket.suggested_type)}</b>». "
-                "Если согласны — сможете исправить на шаге сводки.",
-                parse_mode=ParseMode.HTML,
-            )
+    tasks[user_id] = context.application.create_task(run())
 
-    if _editing(context):
-        return await show_summary(update, context)
-    return await show_attach_ask(update, context)
+
+async def _await_llm(context: ContextTypes.DEFAULT_TYPE, user_id: int, number: str) -> None:
+    """Перед отправкой даём фоновой обработке закончиться, но долго не ждём."""
+    task = context.bot_data.get("llm_tasks", {}).pop(user_id, None)
+    if task is None or task.done():
+        return
+    try:
+        await asyncio.wait_for(asyncio.shield(task), timeout=LLM_SUBMIT_WAIT)
+    except asyncio.TimeoutError:
+        task.cancel()
+        log.warning("Заявка %s: LLM не успел за %.0f с — отправляю исходное описание", number, LLM_SUBMIT_WAIT)
+    except Exception:  # сбой LLM заявку не блокирует
+        log.exception("Заявка %s: ошибка фоновой обработки описания", number)
 
 
 # --- вложения ---------------------------------------------------------------
-
-
-async def attach_ask(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    query = update.callback_query
-    await query.answer()
-    action = query.data.split(":", 1)[1]
-    cfg: Config = context.bot_data["config"]
-
-    if action == "skip":
-        _ticket(context).attachments.clear()
-        return await _after_attachments(update, context)
-
-    await query.edit_message_text(
-        f"📎 Пришлите файлы — фото, видео, документы (до {cfg.max_attachments} шт.).\n"
-        "Можно несколько подряд. Когда закончите — нажмите «Готово».",
-        reply_markup=_attach_done_kb(),
-    )
-    return ATTACH_COLLECT
 
 
 def _extract_attachment(message, index: int) -> Attachment | None:
@@ -633,50 +695,71 @@ def _extract_attachment(message, index: int) -> Attachment | None:
     return None
 
 
-async def attach_collect(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+def _add_attachment(context: ContextTypes.DEFAULT_TYPE, message) -> str:
+    """Добавляет файл из сообщения к заявке. Возвращает текст ответа (HTML)."""
     cfg: Config = context.bot_data["config"]
     ticket = _ticket(context)
-    message = update.effective_message
 
     if len(ticket.attachments) >= cfg.max_attachments:
-        await message.reply_text(
-            f"Достигнут лимит в {cfg.max_attachments} файлов. Нажмите «Готово» или уберите лишнее "
-            "и подайте заявку заново.",
-            reply_markup=_attach_done_kb(),
-        )
-        return ATTACH_COLLECT
+        return f"⚠️ Файл не добавлен: достигнут лимит в {cfg.max_attachments} файлов."
 
     attachment = _extract_attachment(message, len(ticket.attachments) + 1)
     if attachment is None:
-        await message.reply_text(
-            "Это не файл. Пришлите фото, видео или документ — либо нажмите «Готово».",
-            reply_markup=_attach_done_kb(),
-        )
-        return ATTACH_COLLECT
+        return "Это не файл. Пришлите фото, видео или документ."
 
     # Файл больше лимита getFile: переслать в чат по file_id сможем, скачать — нет.
     attachment.too_large = attachment.size > TELEGRAM_DOWNLOAD_LIMIT
     ticket.attachments.append(attachment)
 
-    text = f"✅ Принято: <b>{escape(attachment.file_name)}</b> ({len(ticket.attachments)}/{cfg.max_attachments})"
+    text = f"📎 Принято: <b>{escape(attachment.file_name)}</b> ({len(ticket.attachments)}/{cfg.max_attachments})"
     if attachment.too_large:
         text += (
-            f"\n⚠️ Файл большой ({attachment.size_mb}) — он уйдёт в чат маркетинга, "
+            f"\n⚠️ Файл большой ({attachment.size_mb}) — он уйдёт в чат отдела, "
             "но не сохранится в общей папке. Если он важен, пришлите ссылкой в описании."
         )
-    await message.reply_text(text, reply_markup=_attach_done_kb(), parse_mode=ParseMode.HTML)
+    return text
+
+
+async def extra_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Файл, присланный после описания или пока бот занят предыдущим сообщением
+    (альбом приходит пачкой): добавляем к заявке, шаг диалога не меняем."""
+    if _ticket(context).number:
+        return  # заявка уже отправляется — к ней файл не попадёт
+    await update.effective_message.reply_text(
+        _add_attachment(context, update.effective_message), parse_mode=ParseMode.HTML
+    )
+
+
+async def attach_collect(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Пересбор материалов из сводки («Исправить заявку» → «Материалы»)."""
+    await update.effective_message.reply_text(
+        _add_attachment(context, update.effective_message),
+        reply_markup=_attach_done_kb(),
+        parse_mode=ParseMode.HTML,
+    )
     return ATTACH_COLLECT
 
 
 async def attach_done(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     await update.callback_query.answer()
-    return await _after_attachments(update, context)
+    return await show_summary(update, context)
 
 
-async def _after_attachments(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    if _editing(context):
+# --- срок и приоритет -------------------------------------------------------
+
+
+def _set_deadline(ticket: Ticket, day: date | None) -> None:
+    """Срок и приоритет задаются вместе: «сегодня» — срочно, остальное — обычный."""
+    ticket.deadline = day.strftime("%d.%m.%Y") if day else NO_DEADLINE
+    key = "urgent" if day is not None and day <= date.today() else "normal"
+    _, ticket.priority, ticket.priority_value = PRIORITIES[key]
+
+
+async def _after_deadline(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """После срока — сразу сводка; телефон спрашиваем, только если ещё не знаем его."""
+    if _editing(context) or valid_phone(_ticket(context).phone):
         return await show_summary(update, context)
-    return await show_deadline(update, context)
+    return await show_phone(update, context)
 
 
 async def deadline_entered(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -699,12 +782,8 @@ async def deadline_entered(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         )
         return DEADLINE
 
-    ticket = _ticket(context)
-    ticket.deadline = parsed.strftime("%d.%m.%Y")
-
-    if _editing(context):
-        return await show_summary(update, context)
-    return await show_priority(update, context)
+    _set_deadline(_ticket(context), parsed)
+    return await _after_deadline(update, context)
 
 
 async def deadline_manual(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -728,36 +807,15 @@ async def deadline_preset(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         days = int(query.data.split(":")[2])
     except (IndexError, ValueError):
         days = 0
-    _ticket(context).deadline = (date.today() + timedelta(days=days)).strftime("%d.%m.%Y")
-
-    if _editing(context):
-        return await show_summary(update, context)
-    return await show_priority(update, context)
+    _set_deadline(_ticket(context), date.today() + timedelta(days=days))
+    return await _after_deadline(update, context)
 
 
 async def deadline_skipped(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
     await query.answer()
-    _ticket(context).deadline = NO_DEADLINE
-
-    if _editing(context):
-        return await show_summary(update, context)
-    return await show_priority(update, context)
-
-
-async def priority_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    query = update.callback_query
-    await query.answer()
-    key = query.data.split(":", 1)[1]
-    _, name, value = PRIORITIES[key]
-
-    ticket = _ticket(context)
-    ticket.priority = name
-    ticket.priority_value = value
-
-    if _editing(context):
-        return await show_summary(update, context)
-    return await show_contact(update, context)
+    _set_deadline(_ticket(context), None)
+    return await _after_deadline(update, context)
 
 
 async def contact_entered(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -768,12 +826,8 @@ async def contact_entered(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
         return CONTACT
 
-    ticket = _ticket(context)
-    ticket.contact = text[:300]
-
-    if _editing(context):
-        return await show_summary(update, context)
-    return await show_phone(update, context)
+    _ticket(context).contact = text[:300]
+    return await _after_deadline(update, context)
 
 
 async def phone_entered(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -806,6 +860,14 @@ async def final_action(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
         await query.edit_message_text("Что исправить?", reply_markup=_edit_kb())
         return EDIT_MENU
 
+    if action == "requester":
+        await query.edit_message_text(
+            "Что изменить в данных заявителя?\n"
+            "Новые данные бот запомнит и подставит в следующих заявках.",
+            reply_markup=_requester_kb(),
+        )
+        return EDIT_MENU
+
     return await _submit(update, context)
 
 
@@ -836,8 +898,6 @@ async def edit_choice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
         return ATTACH_COLLECT
     if field == "deadline":
         return await show_deadline(update, context)
-    if field == "priority":
-        return await show_priority(update, context)
     if field == "contact":
         return await show_contact(update, context)
     if field == "phone":
@@ -872,6 +932,11 @@ async def _submit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     ticket.tg_user_id = user.id
 
     await query.edit_message_text("⏳ Отправляю заявку…")
+
+    if not ticket.deadline or not ticket.priority:
+        _set_deadline(ticket, None)  # черновик старого сценария без срока/приоритета
+    # краткое описание от LLM нужно для заголовка задачи — дожидаемся (недолго)
+    await _await_llm(context, user.id, ticket.number)
 
     error: str | None = None
     if planner is None:
@@ -1435,6 +1500,8 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 def build_conversation() -> ConversationHandler:
     nav = CallbackQueryHandler(nav_back, pattern=r"^nav:")
+    # файл после шага описания — просто добавляется к заявке
+    media = MessageHandler(MEDIA, extra_media)
     return ConversationHandler(
         entry_points=[
             CommandHandler("start", start),
@@ -1459,14 +1526,13 @@ def build_conversation() -> ConversationHandler:
             DESCRIPTION: [
                 nav,
                 MessageHandler(filters.TEXT & ~filters.COMMAND, description_entered),
+                # файл с подписью — это описание с вложением
+                MessageHandler(MEDIA, description_media),
             ],
-            ATTACH_ASK: [CallbackQueryHandler(attach_ask, pattern=r"^attach:(yes|skip)$"), nav],
+            # пересбор материалов из сводки
             ATTACH_COLLECT: [
                 CallbackQueryHandler(attach_done, pattern=r"^attach:done$"),
-                MessageHandler(
-                    filters.PHOTO | filters.Document.ALL | filters.VIDEO | filters.ANIMATION,
-                    attach_collect,
-                ),
+                MessageHandler(MEDIA, attach_collect),
                 # текст на этом шаге — подскажем, что ждём файл или «Готово»
                 MessageHandler(filters.TEXT & ~filters.COMMAND, attach_collect),
             ],
@@ -1476,12 +1542,19 @@ def build_conversation() -> ConversationHandler:
                 CallbackQueryHandler(deadline_preset, pattern=r"^deadline:d:\d+$"),
                 nav,
                 MessageHandler(filters.TEXT & ~filters.COMMAND, deadline_entered),
+                media,
             ],
-            PRIORITY: [CallbackQueryHandler(priority_chosen, pattern=r"^prio:"), nav],
-            CONTACT: [nav, MessageHandler(filters.TEXT & ~filters.COMMAND, contact_entered)],
-            PHONE: [nav, MessageHandler(filters.TEXT & ~filters.COMMAND, phone_entered)],
-            CONFIRM: [CallbackQueryHandler(final_action, pattern=r"^final:")],
-            EDIT_MENU: [CallbackQueryHandler(edit_choice, pattern=r"^edit:")],
+            CONTACT: [
+                nav,
+                MessageHandler(filters.TEXT & ~filters.COMMAND, contact_entered),
+                media,
+            ],
+            PHONE: [nav, MessageHandler(filters.TEXT & ~filters.COMMAND, phone_entered), media],
+            CONFIRM: [CallbackQueryHandler(final_action, pattern=r"^final:"), media],
+            EDIT_MENU: [CallbackQueryHandler(edit_choice, pattern=r"^edit:"), media],
+            # Пока обрабатывается предыдущее сообщение, остальные апдейты диалог пропускает.
+            # Файлы альбома приходят пачкой — без этого все, кроме первого, терялись бы.
+            ConversationHandler.WAITING: [media],
         },
         fallbacks=[
             CommandHandler("cancel", cancel),

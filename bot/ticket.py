@@ -296,19 +296,15 @@ def summary_html(t: Ticket) -> str:
         "<b>📋 Проверьте заявку</b>",
         "",
         f"<b>Кому (отдел):</b> {e(t.target_department_name or t.target_department)}",
-        f"<b>Ваше подразделение:</b> {e(t.department or '—')}"
-        + (f" <i>({e(t.requester_category)})</i>" if t.requester_category else ""),
         f"<b>Тип обращения:</b> {e(t.task_type)}",
         f"<b>Описание:</b> {e(t.description)}",
-    ]
-    if t.description_normalized:
-        lines.append(f"<b>Кратко (LLM):</b> <i>{e(t.description_normalized)}</i>")
-    if t.suggested_type and t.suggested_type != t.task_type:
-        lines.append(f"<i>💡 Похоже на тип «{e(t.suggested_type)}» — можно исправить.</i>")
-    lines.append(f"<b>Материалы:</b> {e(_attachments_short(t))}")
-    lines += [
-        f"<b>Дедлайн:</b> {e(t.deadline or NO_DEADLINE)}",
+        f"<b>Материалы:</b> {e(_attachments_short(t))}",
+        f"<b>Срок:</b> {e(t.deadline or NO_DEADLINE)}",
         f"<b>Приоритет:</b> {e(t.priority)}",
+        "",
+        "<b>👤 Заявитель</b>",
+        f"<b>Подразделение:</b> {e(t.department or '—')}"
+        + (f" <i>({e(t.requester_category)})</i>" if t.requester_category else ""),
         f"<b>Контакт:</b> {e(t.contact)}",
         f"<b>Телефон:</b> {e(t.phone or '—')}",
     ]

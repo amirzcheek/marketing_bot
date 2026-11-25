@@ -39,6 +39,8 @@ class Department:
     staff: dict[str, str] = field(default_factory=dict)
     # действия-кнопки под уведомлением: [{label, bucket, done}]
     actions: tuple[dict, ...] = ()
+    # спрашивать ли у заявителя срок; False — заявка уходит «без срока» с обычным приоритетом
+    ask_deadline: bool = True
 
 
 class DepartmentRegistry:
@@ -141,6 +143,7 @@ def _parse_department(code: str, raw: dict, cfg: Config) -> Department:
         type_buckets=type_buckets,
         staff=staff,
         actions=actions,
+        ask_deadline=bool(raw.get("ask_deadline", True)),
     )
 
 
