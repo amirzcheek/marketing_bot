@@ -39,8 +39,12 @@ from .llm import LLMClient
 from .router import TicketRouter
 from .storage import log_fallback, log_request
 from .ticket import (
+    CORP_EMAIL_FIELDS,
+    CORP_EMAIL_KIND,
     Attachment,
     Ticket,
+    clean_corp_field,
+    corp_email_description,
     new_number,
     notification_html,
     planner_description,
@@ -71,6 +75,10 @@ log = logging.getLogger(__name__)
     CONFIRM,
     EDIT_MENU,
 ) = range(16)
+
+# Учётная запись: подвид (корп. почта / другое) и анкета корп. почты.
+# Новые состояния — строго после старых, чтобы номера сохранённых черновиков не сдвинулись.
+ACC_KIND, ACC_FIELD = range(16, 18)
 
 # ATTACH_ASK и PRIORITY в диалоге больше не используются (файлы принимаются на шаге
 # описания, приоритет выводится из срока). Имена оставлены, чтобы номера состояний
@@ -208,11 +216,12 @@ def _confirm_kb() -> InlineKeyboardMarkup:
     )
 
 
-def _edit_kb() -> InlineKeyboardMarkup:
+def _edit_kb(ticket: Ticket) -> InlineKeyboardMarkup:
+    desc_label = "Данные для почты" if ticket.is_corp_email else "Описание"
     return InlineKeyboardMarkup(
         [
             [InlineKeyboardButton("Тип обращения", callback_data="edit:type")],
-            [InlineKeyboardButton("Описание", callback_data="edit:description")],
+            [InlineKeyboardButton(desc_label, callback_data="edit:description")],
             [InlineKeyboardButton("Материалы", callback_data="edit:attachments")],
             [InlineKeyboardButton("Срок", callback_data="edit:deadline")],
             [InlineKeyboardButton("⬅️ Назад к сводке", callback_data="edit:back")],
@@ -309,6 +318,9 @@ async def show_task_type(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 
 async def show_description(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if _ticket(context).is_corp_email:
+        # у заявки на почту вместо описания анкета — «Назад» со следующих шагов ведёт в её конец
+        return await show_corp_field(update, context, len(CORP_EMAIL_FIELDS) - 1)
     await _send(
         update,
         "<b>Шаг: описание.</b> Опишите задачу: что нужно, для чего, пожелания по формату.\n\n"
@@ -317,6 +329,48 @@ async def show_description(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         _back_only_kb(context, "type"),
     )
     return DESCRIPTION
+
+
+async def show_account_kind(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    kb = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("📧 Новая корпоративная почта", callback_data=f"acc:{CORP_EMAIL_KIND}")],
+            [InlineKeyboardButton("🔑 Другое: доступы, пароль, права", callback_data="acc:other")],
+            _back_row(context, "type"),
+        ]
+    )
+    await _send(
+        update,
+        "<b>Шаг: учётная запись.</b> Что нужно?\n"
+        "<i>Для новой корпоративной почты (@knus.edu.kz) бот попросит данные сотрудника "
+        "как в удостоверении.</i>",
+        kb,
+    )
+    return ACC_KIND
+
+
+async def show_corp_field(update: Update, context: ContextTypes.DEFAULT_TYPE, index: int) -> int:
+    """Шаг анкеты корпоративной почты: по одному полю за раз."""
+    index = max(0, min(index, len(CORP_EMAIL_FIELDS) - 1))
+    context.user_data["corp_step"] = index
+    ticket = _ticket(context)
+    data = ticket.extra.setdefault("corp_email", {})
+    key, _, question, example = CORP_EMAIL_FIELDS[index]
+
+    text = (
+        f"<b>Корпоративная почта · {index + 1}/{len(CORP_EMAIL_FIELDS)}.</b> {question}\n"
+        f"Например: <code>{escape(example)}</code>"
+    )
+    rows: list[list[InlineKeyboardButton]] = []
+    if key == "dept" and ticket.department and not data.get("dept"):
+        # чаще всего почту просят себе или коллеге из своего подразделения
+        rows.append([InlineKeyboardButton(f"Как у меня: {_short(ticket.department, 40)}", callback_data="corp:same_dept")])
+    if data.get(key):
+        text += f"\n\nСейчас: <b>{escape(data[key])}</b>"
+        rows.append([InlineKeyboardButton("✅ Оставить как есть", callback_data="corp:keep")])
+    rows.append(_back_row(context, f"corp:{index - 1}" if index else "acc_kind"))
+    await _send(update, text, InlineKeyboardMarkup(rows))
+    return ACC_FIELD
 
 
 async def show_deadline(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -463,6 +517,7 @@ _NAV = {
     "category": show_category,
     "department": show_department,
     "type": show_task_type,
+    "acc_kind": show_account_kind,
     "description": show_description,
     "deadline": show_deadline,
     "summary": show_summary,
@@ -474,6 +529,12 @@ async def nav_back(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
     await query.answer()
     target = query.data.split(":", 1)[1]
+    if target.startswith("corp:"):
+        try:
+            index = int(target.split(":", 1)[1])
+        except ValueError:
+            index = 0
+        return await show_corp_field(update, context, index)
     handler = _NAV.get(target, show_menu)
     return await handler(update, context)
 
@@ -535,9 +596,83 @@ async def task_type_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     ticket.task_type = name
     ticket.category = TASK_TYPE_CATEGORY.get(key, "")  # метка применится только к плану маркетинга
 
-    if _editing(context):
+    if key == "account":
+        # подвид спрашиваем всегда, даже при правке: от него зависит, какие данные нужны
+        return await show_account_kind(update, context)
+    _drop_corp_email(ticket)
+
+    if _editing(context) and ticket.description:
         return await show_summary(update, context)
     return await show_description(update, context)
+
+
+def _drop_corp_email(ticket: Ticket) -> None:
+    """Заявка перестала быть заявкой на почту: анкету и собранное из неё описание убираем."""
+    if ticket.is_corp_email:
+        ticket.description = ""
+        ticket.description_normalized = ""
+    ticket.extra.pop("account_kind", None)
+    ticket.extra.pop("corp_email", None)
+
+
+async def account_kind_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+    kind = query.data.split(":", 1)[1]
+    ticket = _ticket(context)
+
+    if kind == CORP_EMAIL_KIND:
+        return await show_corp_field(update, context, 0)
+
+    _drop_corp_email(ticket)
+    if _editing(context) and ticket.description:
+        return await show_summary(update, context)
+    return await show_description(update, context)
+
+
+async def _corp_next(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Следующее поле анкеты; после последнего — заявка собрана, идём к сроку/телефону."""
+    index = context.user_data.get("corp_step", 0) + 1
+    if index < len(CORP_EMAIL_FIELDS):
+        return await show_corp_field(update, context, index)
+
+    ticket = _ticket(context)
+    data = ticket.extra.get("corp_email") or {}
+    missing = next((i for i, f in enumerate(CORP_EMAIL_FIELDS) if not data.get(f[0])), None)
+    if missing is not None:
+        return await show_corp_field(update, context, missing)
+
+    ticket.extra["account_kind"] = CORP_EMAIL_KIND
+    ticket.description = corp_email_description(data)
+    # ФИО и латиница должны дойти до ДИТ буква в букву — LLM здесь не нужен
+    _cancel_llm(context, update.effective_user.id)
+    ticket.description_normalized = ""
+    ticket.suggested_type = ""
+    return await _after_description(update, context)
+
+
+async def corp_field_entered(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    index = context.user_data.get("corp_step", 0)
+    key = CORP_EMAIL_FIELDS[index][0]
+    value, error = clean_corp_field(key, update.effective_message.text or "")
+    if error:
+        await update.effective_message.reply_text(error, parse_mode=ParseMode.HTML)
+        return ACC_FIELD
+    _ticket(context).extra.setdefault("corp_email", {})[key] = value
+    return await _corp_next(update, context)
+
+
+async def corp_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Кнопки анкеты: «Как у меня» (департамент заявителя) и «Оставить как есть»."""
+    query = update.callback_query
+    await query.answer()
+    action = query.data.split(":", 1)[1]
+    ticket = _ticket(context)
+    index = context.user_data.get("corp_step", 0)
+    key = CORP_EMAIL_FIELDS[index][0]
+    if action == "same_dept" and key == "dept" and ticket.department:
+        ticket.extra.setdefault("corp_email", {})["dept"] = ticket.department
+    return await _corp_next(update, context)
 
 
 async def task_type_other(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -550,8 +685,9 @@ async def task_type_other(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     ticket.request_type = "other"
     ticket.task_type = text[:100]
     ticket.category = ""  # произвольный тип метке не соответствует
+    _drop_corp_email(ticket)
 
-    if _editing(context):
+    if _editing(context) and ticket.description:
         return await show_summary(update, context)
     return await show_description(update, context)
 
@@ -589,7 +725,12 @@ async def _description_done(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     ticket.description = text[:4000]
     # LLM работает в фоне — человек идёт дальше, результат подставится при отправке
     _start_llm(context, update.effective_user.id, ticket)
+    return await _after_description(update, context)
 
+
+async def _after_description(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Описание (или анкета почты) готово: дальше срок, если отдел его спрашивает, иначе телефон/сводка."""
+    ticket = _ticket(context)
     if _editing(context):
         return await show_summary(update, context)
     if _asks_deadline(context):
@@ -607,10 +748,8 @@ def _start_llm(context: ContextTypes.DEFAULT_TYPE, user_id: int, ticket: Ticket)
     Задачи лежат в bot_data (он не сохраняется на диск): asyncio.Task не пиклится,
     в user_data ему нельзя.
     """
+    _cancel_llm(context, user_id)  # описание переписали — прежний результат не нужен
     tasks: dict = context.bot_data.setdefault("llm_tasks", {})
-    previous = tasks.pop(user_id, None)
-    if previous is not None and not previous.done():
-        previous.cancel()  # описание переписали — прежний результат не нужен
 
     ticket.description_normalized = ""
     ticket.suggested_type = ""
@@ -642,6 +781,12 @@ def _start_llm(context: ContextTypes.DEFAULT_TYPE, user_id: int, ticket: Ticket)
             ticket.suggested_type = suggested
 
     tasks[user_id] = context.application.create_task(run())
+
+
+def _cancel_llm(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> None:
+    previous = context.bot_data.setdefault("llm_tasks", {}).pop(user_id, None)
+    if previous is not None and not previous.done():
+        previous.cancel()
 
 
 async def _await_llm(context: ContextTypes.DEFAULT_TYPE, user_id: int, number: str) -> None:
@@ -857,7 +1002,7 @@ async def final_action(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
         return ConversationHandler.END
 
     if action == "edit":
-        await query.edit_message_text("Что исправить?", reply_markup=_edit_kb())
+        await query.edit_message_text("Что исправить?", reply_markup=_edit_kb(_ticket(context)))
         return EDIT_MENU
 
     if action == "requester":
@@ -887,6 +1032,8 @@ async def edit_choice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
     if field == "type":
         return await show_task_type(update, context)
     if field == "description":
+        if _ticket(context).is_corp_email:
+            return await show_corp_field(update, context, 0)
         return await show_description(update, context)
     if field == "attachments":
         _ticket(context).attachments.clear()  # проще пересобрать список, чем удалять по одному
@@ -1522,6 +1669,13 @@ def build_conversation() -> ConversationHandler:
             TASK_TYPE_OTHER: [
                 nav,
                 MessageHandler(filters.TEXT & ~filters.COMMAND, task_type_other),
+            ],
+            ACC_KIND: [CallbackQueryHandler(account_kind_chosen, pattern=r"^acc:"), nav, media],
+            ACC_FIELD: [
+                CallbackQueryHandler(corp_button, pattern=r"^corp:"),
+                nav,
+                MessageHandler(filters.TEXT & ~filters.COMMAND, corp_field_entered),
+                media,
             ],
             DESCRIPTION: [
                 nav,

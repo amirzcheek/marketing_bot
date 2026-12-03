@@ -18,6 +18,58 @@ def valid_phone(text: str) -> bool:
     return len(re.sub(r"\D", "", text or "")) >= PHONE_MIN_DIGITS
 
 
+# --- заявка на корпоративную почту (тип «Учётная запись», подвид corp_email) ---
+
+CORP_EMAIL_KIND = "corp_email"
+
+# Поля анкеты: (ключ, подпись в заявке, вопрос, пример). Порядок = порядок шагов.
+CORP_EMAIL_FIELDS: list[tuple[str, str, str, str]] = [
+    ("fio", "ФИО (как в удостоверении)",
+     "ФИО сотрудника полностью — <b>как в удостоверении личности</b>.",
+     "Смагулова Айгуль Ериковна"),
+    ("latin", "Имя и фамилия на английском",
+     "Имя и фамилия <b>на английском — как в удостоверении</b> (латиницей).",
+     "Aigul Smagulova"),
+    ("dept", "Департамент",
+     "Департамент (подразделение) сотрудника.",
+     "Департамент маркетинга и связей с общественностью"),
+    ("position", "Должность",
+     "Должность сотрудника.",
+     "Менеджер"),
+    ("manager", "Руководитель (ФИО)",
+     "ФИО непосредственного руководителя.",
+     "Ахметов Ерлан Серикович"),
+]
+
+_LATIN_RE = re.compile(r"^[A-Za-z]+(?:[ '\-][A-Za-z]+)+$")
+
+
+def clean_corp_field(key: str, text: str) -> tuple[str, str]:
+    """Проверяет и нормализует ответ анкеты. Возвращает (значение, ошибка)."""
+    value = " ".join((text or "").split())
+    if key in ("fio", "manager"):
+        if re.search(r"[\d@]", value) or len(value.split()) < 2 or len(value) > 150:
+            return "", "Нужны фамилия и имя (отчество — если есть), без цифр. Введите ещё раз:"
+        return value, ""
+    if key == "latin":
+        if not _LATIN_RE.match(value) or len(value) > 100:
+            return "", (
+                "Нужны имя и фамилия латинскими буквами, как в удостоверении, "
+                "например <code>Aigul Smagulova</code>. Введите ещё раз:"
+            )
+        return value, ""
+    if len(value) < 2 or len(value) > 200:
+        return "", "Слишком коротко. Введите ещё раз:"
+    return value, ""
+
+
+def corp_email_description(data: dict) -> str:
+    """Текст заявки на корпоративную почту — идёт в описание Planner и уведомление."""
+    lines = ["Создать корпоративную почту (@knus.edu.kz) и учётную запись."]
+    lines += [f"{label}: {data.get(key) or '—'}" for key, label, _, _ in CORP_EMAIL_FIELDS]
+    return "\n".join(lines)
+
+
 @dataclass
 class Attachment:
     file_id: str = ""
@@ -114,8 +166,15 @@ class Ticket:
         return self.description_normalized or self.description
 
     @property
+    def is_corp_email(self) -> bool:
+        return self.extra.get("account_kind") == CORP_EMAIL_KIND
+
+    @property
     def gist(self) -> str:
         """Краткая суть для заголовка задачи."""
+        if self.is_corp_email:
+            fio = (self.extra.get("corp_email") or {}).get("fio") or "—"
+            return f"Корпоративная почта: {fio}"
         text = " ".join(self.effective_description.split())
         if len(text) <= MAX_TITLE_GIST:
             return text
@@ -297,7 +356,8 @@ def summary_html(t: Ticket) -> str:
         "",
         f"<b>Кому (отдел):</b> {e(t.target_department_name or t.target_department)}",
         f"<b>Тип обращения:</b> {e(t.task_type)}",
-        f"<b>Описание:</b> {e(t.description)}",
+        (f"<b>Данные для почты:</b>\n{e(t.description)}" if t.is_corp_email
+         else f"<b>Описание:</b> {e(t.description)}"),
         f"<b>Материалы:</b> {e(_attachments_short(t))}",
         f"<b>Срок:</b> {e(t.deadline or NO_DEADLINE)}",
         f"<b>Приоритет:</b> {e(t.priority)}",
