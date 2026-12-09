@@ -331,17 +331,26 @@ async def show_description(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     return DESCRIPTION
 
 
+# Типы обращения, у которых сначала выбирается подвид: новая корпоративная почта (анкета вместо описания)
+# или другое (обычное описание). Текст шага и вторая кнопка свои у каждого типа.
+ACCOUNT_KIND_TYPES: dict[str, tuple[str, str]] = {
+    "account": ("учётная запись", "🔑 Другое: доступы, пароль, права"),
+    "email": ("электронная почта", "✉️ Другое: вход, письма, настройка"),
+}
+
+
 async def show_account_kind(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    step, other = ACCOUNT_KIND_TYPES.get(_ticket(context).request_type, ACCOUNT_KIND_TYPES["account"])
     kb = InlineKeyboardMarkup(
         [
             [InlineKeyboardButton("📧 Новая корпоративная почта", callback_data=f"acc:{CORP_EMAIL_KIND}")],
-            [InlineKeyboardButton("🔑 Другое: доступы, пароль, права", callback_data="acc:other")],
+            [InlineKeyboardButton(other, callback_data="acc:other")],
             _back_row(context, "type"),
         ]
     )
     await _send(
         update,
-        "<b>Шаг: учётная запись.</b> Что нужно?\n"
+        f"<b>Шаг: {step}.</b> Что нужно?\n"
         "<i>Для новой корпоративной почты (@knus.edu.kz) бот попросит данные сотрудника "
         "как в удостоверении.</i>",
         kb,
@@ -596,7 +605,7 @@ async def task_type_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     ticket.task_type = name
     ticket.category = TASK_TYPE_CATEGORY.get(key, "")  # метка применится только к плану маркетинга
 
-    if key == "account":
+    if key in ACCOUNT_KIND_TYPES:
         # подвид спрашиваем всегда, даже при правке: от него зависит, какие данные нужны
         return await show_account_kind(update, context)
     _drop_corp_email(ticket)
