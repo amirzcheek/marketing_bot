@@ -16,6 +16,7 @@ import re
 import shutil
 import tempfile
 from datetime import datetime
+from html import escape
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -524,6 +525,58 @@ async def create_ticket(request: web.Request) -> web.Response:
 # --- фоновый рефрешер статусов ---------------------------------------------
 
 
+# --- напоминание по заявке (POST /api/tickets/{id}/remind) ------------------
+#
+# Календарь мероприятий портала шлёт его за 3 дня до мероприятия, о котором ДИТ получил заявку заранее:
+# в чаты отдела заявки уходит сообщение с номером и ссылкой на задачу, новой задачи в Planner нет.
+
+REMIND_TEXT_MAX = 3000
+
+
+async def remind_ticket(request: web.Request) -> web.Response:
+    request_id = request.match_info["ticket_id"].strip().upper()
+    if not re.fullmatch(r"[A-Z0-9-]{8,64}", request_id):
+        return _json({"error": "invalid_ticket_id"}, status=400)
+    try:
+        data = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return _json({"error": "validation_error", "message": "Ожидается JSON"}, status=400)
+    text = str(data.get("text", "") if isinstance(data, dict) else "").strip()
+    if not 10 <= len(text) <= REMIND_TEXT_MAX:
+        return _json(
+            {"error": "validation_error", "message": f"Текст напоминания от 10 до {REMIND_TEXT_MAX} знаков"},
+            status=400,
+        )
+    db: RequestsDB = request.app["db"]
+    row = await db.get_by_id(request_id)
+    if row is None:
+        return _json({"error": "not_found"}, status=404)
+    registry: DepartmentRegistry | None = request.app.get("registry")
+    dep = registry.get(row["target_department"] or "marketing") if registry else None
+    chat_ids = dep.notification_chat_ids if dep else ()
+    bot: Bot | None = request.app.get("bot")
+    if not bot or not chat_ids:
+        return _json({"error": "no_chats", "message": "У отдела заявки нет чата уведомлений"}, status=503)
+
+    html = f"⏰ <b>Напоминание по заявке {escape(request_id)}</b>\n\n{escape(text)}"
+    url = _planner_url(request.app["config"], row["planner_task_id"])
+    if url:
+        html += f'\n\n<a href="{escape(url)}">Задача в Planner</a>'
+    sent = 0
+    for chat_id in chat_ids:
+        try:
+            await bot.send_message(
+                chat_id=chat_id, text=html, parse_mode=ParseMode.HTML, disable_web_page_preview=True
+            )
+            sent += 1
+        except TelegramError as exc:
+            log.error("Заявка %s: напоминание в чат %s не отправлено: %s", request_id, chat_id, exc)
+    if not sent:
+        return _json({"error": "telegram_error", "message": "Напоминание не отправлено"}, status=502)
+    log.info("Заявка %s: напоминание отправлено в чатов: %d", request_id, sent)
+    return _json({"ok": True, "id": request_id, "chats": sent})
+
+
 def _plan_for(app: web.Application, row: dict) -> str:
     """План заявки: из строки, иначе — по отделу из реестра (старые строки без plan_id)."""
     plan = row.get("planner_plan_id")
@@ -607,6 +660,7 @@ def build_app(
     app.router.add_get("/api/tickets", tickets)
     app.router.add_get("/api/tickets/{ticket_id}", ticket_detail)  # одна заявка по номеру
     app.router.add_post("/api/tickets", create_ticket)  # приём заявки с веб-портала
+    app.router.add_post("/api/tickets/{ticket_id}/remind", remind_ticket)  # напоминание в чаты отдела
     return app
 
 

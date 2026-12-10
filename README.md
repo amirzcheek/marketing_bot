@@ -40,7 +40,7 @@ bot/ticket.py        модель заявки, номер, форматиров
 bot/llm.py           нормализация описания (OpenAI-совместимый эндпоинт)
 bot/graph.py         Microsoft Graph (мультиплановый): Planner + SharePoint
 bot/db.py            SQLite: связь пользователь→заявки, агрегаты и статусный кеш
-bot/api.py           HTTP API (aiohttp): /health, /api/stats, GET+POST /api/tickets, рефрешер
+bot/api.py           HTTP API (aiohttp): /health, /api/stats, GET+POST /api/tickets, напоминание, рефрешер
 bot/storage.py       jsonl-логи заявок и fallback
 ```
 
@@ -236,6 +236,10 @@ Telegram принимает для лички только **числовой** 
   (до `MAX_ATTACHMENTS`, ≤20 МБ каждый). Создаёт задачу в плане отдела, грузит файлы в SharePoint,
   шлёт уведомление в чат отдела, пишет в SQLite (`source='web'`). Ответ
   `201 {ok, id, planner_url, attachments, warnings}` или `4xx/5xx` с `{error, message}`.
+- `POST /api/tickets/{id}/remind` → **напоминание по заявке** в чаты её отдела: JSON `{"text": "…"}`
+  (10–3000 знаков), задачи в Planner не создаёт. Шлёт «Календарь мероприятий» портала за 3 дня до мероприятия,
+  о котором ДИТ получил заявку раньше. Ответ `200 {ok, id, chats}`; `404 not_found` — заявки нет,
+  `400 validation_error`, `503 no_chats` — у отдела нет чата, `502 telegram_error` — ни в один чат не ушло.
 
 ### Как статус попадает в API
 
